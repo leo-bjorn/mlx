@@ -1194,8 +1194,12 @@ std::tuple<bool, std::string> has_fused_kernel(
         "the full attention kernel with a window requires the query sequence "
         "to be no longer than the key sequence."};
   }
-  if (output_logsumexp && window_size > 0) {
-    return {false, "window support for backward attention is NYI"};
+  if (output_logsumexp && window_size > 0 && q.shape(2) <= 8) {
+    // The vector kernel does not save a logsumexp.
+    return {
+        false,
+        "window support for backward attention needs the full attention "
+        "kernel"};
   }
 
   if (output_logsumexp && has_arr_mask) {
@@ -1319,6 +1323,7 @@ struct SDPAVJPTileParams {
   float scale;
   int diag_off;
   int causal;
+  int window_size;
 };
 
 array ensure_row_contiguous(const array& x, metal::Device& d, const Stream& s) {
@@ -1404,7 +1409,8 @@ void sdpa_vjp_blocked(
     array& dk,
     array& dv,
     float scale,
-    bool causal) {
+    bool causal,
+    int window_size) {
   auto& compute_encoder = metal::get_command_encoder(s);
 
   const int B = q.shape(0);
@@ -1482,6 +1488,18 @@ void sdpa_vjp_blocked(
 
   const int n_i = (qL + BQ - 1) / BQ;
 
+  // A window can skip a whole tile, so start the outputs from zeros.
+  if (window_size > 0) {
+    array zero(0, dq.dtype());
+    fill_gpu(zero, dq, s);
+    fill_gpu(zero, dk, s);
+    fill_gpu(zero, dv, s);
+    compute_encoder.add_temporary(std::move(zero));
+  }
+  // Track whether a query tile already wrote its dQ, so it can skip tiles
+  // without accumulating into uninitialized memory.
+  std::vector<char> dq_done(n_i, 0);
+
   const Strides q_bs = {
       H * int64_t(qL) * D, G * int64_t(qL) * D, int64_t(qL) * D};
   const Strides o_bs = {
@@ -1514,6 +1532,16 @@ void sdpa_vjp_blocked(
       // Skip tiles that lie entirely above the causal diagonal.
       if (causal && j0 > i0 + bq_len - 1 + diag_off) {
         continue;
+      }
+      // Skip key tiles that lie entirely outside the sliding window.
+      if (window_size > 0) {
+        const int pos_lo = i0 + diag_off;
+        const int pos_hi = i0 + bq_len - 1 + diag_off;
+        const int k_lo = pos_lo - window_size + 1;
+        const int k_hi = causal ? (pos_hi + 1) : (pos_hi + window_size);
+        if (j0 + bk_len <= k_lo || j0 >= k_hi) {
+          continue;
+        }
       }
 
       array q_sl = vjp_row_slice(q, i0, bq_len);
@@ -1578,7 +1606,15 @@ void sdpa_vjp_blocked(
       array p_v = vjp_view(p_buf, {BH, bq_len, bk_len});
 
       SDPAVJPTileParams params{
-          bq_len, bk_len, qL, i0, j0, scale, diag_off, causal ? 1 : 0};
+          bq_len,
+          bk_len,
+          qL,
+          i0,
+          j0,
+          scale,
+          diag_off,
+          causal ? 1 : 0,
+          window_size};
 
       // P = exp(scale * S - lse), dS = P * (dP - delta) * scale
       compute_encoder.set_compute_pipeline_state(ds_kernel);
@@ -1659,7 +1695,9 @@ void sdpa_vjp_blocked(
           o_bs);
 
       // dQ[i0] += dQ_tile, dK[j0] += sum_G dK_tile, dV[j0] += sum_G dV_tile
-      run_reduce(dq_v, dq_acc, dq, bq_len, D, 1, qL, i0, BH, j0 != 0);
+      const bool dq_accum = dq_done[ii] != 0;
+      run_reduce(dq_v, dq_acc, dq, bq_len, D, 1, qL, i0, BH, dq_accum);
+      dq_done[ii] = 1;
       run_reduce(dk_v, dk_acc, dk, bk_len, D, G, kL, j0, BHk, kv_accum);
       run_reduce(dv_v, dv_acc, dv, bk_len, Dv, G, kL, j0, BHk, kv_accum);
 
@@ -2061,7 +2099,20 @@ void ScaledDotProductAttentionVJP::eval_gpu(
       MTL::Size(32, qL, B * H), MTL::Size(32, 1, 1));
 
   sdpa_vjp_blocked(
-      s, d, q, k, v, odo, lse, cot_o, dq, dk, dv, scale_, do_causal_);
+      s,
+      d,
+      q,
+      k,
+      v,
+      odo,
+      lse,
+      cot_o,
+      dq,
+      dk,
+      dv,
+      scale_,
+      do_causal_,
+      window_size_);
 }
 
 } // namespace mlx::core::fast

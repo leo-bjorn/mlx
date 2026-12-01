@@ -43,6 +43,7 @@ struct SDPAVJPTileParams {
   float scale;
   int diag_off;
   int causal;
+  int window_size;
 };
 
 template <typename T>
@@ -69,10 +70,16 @@ template <typename T>
   float dlt = odo[qi];
   // Fully masked rows carry lse == -inf; exp(-inf - -inf) would be NaN.
   bool dead = (l < 0.0f) && metal::isinf(l);
-  int lim = p.i0 + row + p.diag_off;
+  // Absolute diagonal position and key index of this element.
+  int qpos = p.i0 + row + p.diag_off;
+  int k = p.j0 + col;
+  // Same window predicate as the forward kernels.
+  bool in_window =
+      (p.window_size <= 0) || (abs(qpos - k) < p.window_size);
+  bool causal_ok = (p.causal == 0) || (k <= qpos);
 
   float pv;
-  if (dead || (p.causal != 0 && (p.j0 + col) > lim)) {
+  if (dead || !in_window || !causal_ok) {
     pv = 0.0f;
   } else {
     pv = metal::fast::exp(S[sbase + col] * p.scale - l);

@@ -1409,6 +1409,57 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                     self.assertLess(rel_err(g, e), tol)
 
     @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
+    def test_sdpa_window_grad(self):
+        # The fused backward applies the same window predicate as the forward.
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+        mx.random.seed(0)
+        B, qH, kH, D = 2, 4, 2, 64
+        qL, kL = 128, 160
+        scale = D**-0.5
+
+        for window, causal in product((1, 3, 33), (False, True)):
+            with self.subTest(window=window, causal=causal):
+                q = mx.random.normal((B, qH, qL, D))
+                k = mx.random.normal((B, kH, kL, D))
+                v = mx.random.normal((B, kH, kL, D))
+                cotan = mx.random.normal((B, qH, qL, D))
+
+                ref_mask = make_window_mask(qL, kL, window)
+                if causal:
+                    ref_mask = ref_mask & make_causal_mask(qL, kL)
+
+                def ref(q, k, v):
+                    return mlx_ref_attn(q, k, v, scale=scale, mask=ref_mask)
+
+                def fast(q, k, v):
+                    kwargs = {
+                        "scale": scale,
+                        "window_size": window,
+                        "force_fused": True,
+                    }
+                    if causal:
+                        kwargs["mask"] = "causal"
+                    return mx.fast.scaled_dot_product_attention(q, k, v, **kwargs)
+
+                # Small tiles so tiles are skipped and partially masked.
+                with mx.config.scoped_update(
+                    MLX_SDPA_VJP_FALLBACK=0,
+                    MLX_SDPA_VJP_BQ=32,
+                    MLX_SDPA_VJP_BK=48,
+                ):
+                    _, grads = mx.vjp(fast, [q, k, v], [cotan])
+                    mx.eval(grads)
+                    _, expected = mx.vjp(ref, [q, k, v], [cotan])
+                    mx.eval(expected)
+
+                for name, g, e in zip(("dq", "dk", "dv"), grads, expected):
+                    with self.subTest(window=window, causal=causal, grad=name):
+                        # The fused backward is float32, so use the tolerance
+                        # of the other fused gradient tests.
+                        self.assertTrue(mx.allclose(g, e, atol=1e-2, rtol=1e-2))
+
+    @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
     def test_sdpa_force_fused_metal(self):
         if mx.default_device() != mx.gpu:
             self.skipTest("requires GPU")
